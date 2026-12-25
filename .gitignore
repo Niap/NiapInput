@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+build/
+vendor/
+models/
+*.DS_Store
