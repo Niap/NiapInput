@@ -208,6 +208,105 @@ final class NiapCoreTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testMixedChineseAndCapitalizedEnglishWord() {
+        let engine = RimeSessionEngine(schemaId: "rime_ice")
+        let mock = MockTranslator()
+        let sm = NiapInputStateMachine(pinyin: engine, translator: mock, debounceMilliseconds: 500)
+
+        // Type "nihao" + Space -> "你好"
+        for ch in "nihao" { _ = sm.handleKey(.letter(ch)) }
+        _ = sm.handleKey(.space)
+        XCTAssertEqual(sm.sentenceBuffer, "你好")
+
+        // Type capitalized "Swift" without tapping Shift!
+        _ = sm.handleKey(.uppercaseLetter("S"))
+        XCTAssertEqual(sm.inlineEnglishMode, .autoWord)
+        for ch in "wift" { _ = sm.handleKey(.letter(ch)) }
+        XCTAssertEqual(sm.sentenceBuffer, "你好 Swift")
+
+        // Space ends autoWord English and resumes Pinyin
+        _ = sm.handleKey(.space)
+        XCTAssertEqual(sm.inlineEnglishMode, .off)
+        XCTAssertEqual(sm.sentenceBuffer, "你好 Swift ")
+
+        // Continue typing Chinese "shijie" + Shift+Enter -> raw mixed Chinese+English!
+        for ch in "shijie" { _ = sm.handleKey(.letter(ch)) }
+        let res = sm.handleKey(.enter(shift: true))
+        XCTAssertEqual(res, .commit("你好 Swift 世界"))
+    }
+
+    @MainActor
+    func testInlineEnglishShiftTapDoesNotFlushBuffer() {
+        let engine = RimeSessionEngine(schemaId: "rime_ice")
+        let mock = MockTranslator()
+        let sm = NiapInputStateMachine(pinyin: engine, translator: mock, debounceMilliseconds: 500)
+
+        // Compose "你好" into buffer
+        for ch in "nihao" { _ = sm.handleKey(.letter(ch)) }
+        _ = sm.handleKey(.space)
+        XCTAssertEqual(sm.sentenceBuffer, "你好")
+
+        // Tap Shift mid-sentence -> enters manual inline English WITHOUT committing!
+        let (toast1, committed1) = sm.handleShiftTap()
+        XCTAssertNil(toast1)
+        XCTAssertNil(committed1)
+        XCTAssertEqual(sm.inlineEnglishMode, .manual)
+
+        // Type lowercase multi-word English + ASCII punctuation verbatim
+        for ch in "docker" { _ = sm.handleKey(.letter(ch)) }
+        _ = sm.handleKey(.space)
+        for ch in "compose" { _ = sm.handleKey(.letter(ch)) }
+        _ = sm.handleKey(.punctuation("."))
+        for ch in "yml" { _ = sm.handleKey(.letter(ch)) }
+        XCTAssertEqual(sm.sentenceBuffer, "你好 docker compose.yml")
+
+        // Tap Shift again -> returns to Chinese Pinyin inside the SAME sentence
+        let (toast2, committed2) = sm.handleShiftTap()
+        XCTAssertNil(toast2)
+        XCTAssertNil(committed2)
+        XCTAssertEqual(sm.inlineEnglishMode, .off)
+
+        // Continue Chinese and Shift+Enter to verify full mixed sentence
+        for ch in "wenjian" { _ = sm.handleKey(.letter(ch)) }
+        let res = sm.handleKey(.enter(shift: true))
+        XCTAssertEqual(res, .commit("你好 docker compose.yml 文件"))
+    }
+
+    @MainActor
+    func testShiftSpaceAcceptsRawPinyinAsEnglish() {
+        let engine = RimeSessionEngine(schemaId: "rime_ice")
+        let mock = MockTranslator()
+        let sm = NiapInputStateMachine(pinyin: engine, translator: mock, debounceMilliseconds: 500)
+
+        // Forgot to switch to English and typed "niap" in Pinyin
+        for ch in "niap" { _ = sm.handleKey(.letter(ch)) }
+        // Shift+Space accepts literal "niap " into buffer
+        XCTAssertEqual(sm.handleKey(.space(shift: true)), .handled)
+        XCTAssertEqual(sm.sentenceBuffer, "niap ")
+
+        // Continue typing Chinese
+        for ch in "shurufa" { _ = sm.handleKey(.letter(ch)) }
+        let res = sm.handleKey(.enter(shift: true))
+        XCTAssertEqual(res, .commit("niap 输入法"))
+    }
+
+    @MainActor
+    func testSmartPunctuationForVersionAndFilename() {
+        let engine = RimeSessionEngine(schemaId: "rime_ice")
+        let mock = MockTranslator()
+        let sm = NiapInputStateMachine(pinyin: engine, translator: mock, debounceMilliseconds: 500)
+
+        for ch in "nihao" { _ = sm.handleKey(.letter(ch)) }
+        _ = sm.handleKey(.space)
+        _ = sm.handleKey(.punctuation(",")) // after CJK -> Chinese comma
+        _ = sm.handleKey(.digit(3))
+        _ = sm.handleKey(.punctuation(".")) // after digit -> ASCII dot!
+        _ = sm.handleKey(.digit(1))
+        _ = sm.handleKey(.digit(4))
+        XCTAssertEqual(sm.sentenceBuffer, "你好，3.14")
+    }
+
     func testLiveHyMT3TranslationEndToEnd() async throws {
         guard ProcessInfo.processInfo.environment["NIAP_LIVE_LLM"] == "1" else {
             return

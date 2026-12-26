@@ -206,14 +206,31 @@ final class CandidateHUDWindow: NSPanel {
         }
 
         // Update badge & style
-        modeBadge.stringValue = state.mode.shortBadge
         if state.mode == .zhToEn {
-            modeBadge.superview?.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            if state.isInlineEnglish {
+                modeBadge.stringValue = state.inlineEnglishMode == .manual ? "中→英 · EN" : "中→英 · 词"
+                modeBadge.superview?.layer?.backgroundColor = NSColor.systemTeal.cgColor
+            } else {
+                modeBadge.stringValue = state.mode.shortBadge
+                modeBadge.superview?.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            }
             styleBadge.stringValue = state.style.displayNameZh
             styleBadge.isHidden = false
         } else {
+            modeBadge.stringValue = state.mode.shortBadge
             modeBadge.superview?.layer?.backgroundColor = NSColor.systemGray.cgColor
             styleBadge.isHidden = true
+        }
+
+        // Dynamic contextual footer hint
+        if state.inlineEnglishMode == .manual {
+            footerHintLabel.stringValue = "Shift 切回拼音   ⏎ 上屏英文   ⇧⏎ 上屏原文"
+        } else if state.inlineEnglishMode == .autoWord {
+            footerHintLabel.stringValue = "Space 结束英文词   ⏎ 上屏英文   ⇧⏎ 上屏原文"
+        } else if !state.candidates.isEmpty {
+            footerHintLabel.stringValue = "⇧Space 原样英文   ⏎ 上屏英文   ⇧⏎ 上屏中文"
+        } else {
+            footerHintLabel.stringValue = "Shift 句内英文   ⏎ 上屏英文   ⇧⏎ 上屏中文"
         }
 
         // Build attributed Chinese + active Pinyin header

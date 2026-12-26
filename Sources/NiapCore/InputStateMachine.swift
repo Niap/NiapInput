@@ -29,9 +29,18 @@ public enum TranslationStatus: Equatable, Sendable {
     case error(String)
 }
 
+public enum InlineEnglishMode: Equatable, Sendable {
+    case off
+    /// Automatically entered when typing an uppercase letter (e.g. "Swift", "GitHub"); exits on Space.
+    case autoWord
+    /// Explicitly toggled via quick Shift tap inside the sentence buffer; stays active across spaces until Shift/Enter.
+    case manual
+}
+
 public struct HUDState: Equatable, Sendable {
     public let isVisible: Bool
     public let mode: InputMode
+    public let inlineEnglishMode: InlineEnglishMode
     public let style: TranslationStyle
     public let sentenceBuffer: String
     public let activePinyinPreedit: String
@@ -45,9 +54,14 @@ public struct HUDState: Equatable, Sendable {
     public let translationStatus: TranslationStatus
     public let pendingCommit: Bool
 
+    public var isInlineEnglish: Bool {
+        inlineEnglishMode != .off
+    }
+
     public static let hidden = HUDState(
         isVisible: false,
         mode: .zhToEn,
+        inlineEnglishMode: .off,
         style: .natural,
         sentenceBuffer: "",
         activePinyinPreedit: "",
@@ -69,7 +83,7 @@ public enum NiapKeyEvent: Equatable, Sendable {
     case uppercaseLetter(Character) // A-Z
     case digit(Int)                 // 0-9
     case punctuation(Character)     // , . ? ! ; : ' " ( ) - = etc.
-    case space
+    case space(shift: Bool)
     case enter(shift: Bool)
     case backspace
     case escape
@@ -80,6 +94,8 @@ public enum NiapKeyEvent: Equatable, Sendable {
     case arrowRight
     case pageUp
     case pageDown
+
+    public static var space: NiapKeyEvent { .space(shift: false) }
 }
 
 public enum StateMachineResult: Equatable, Sendable {
@@ -92,6 +108,8 @@ public enum StateMachineResult: Equatable, Sendable {
 /// Must be driven on a single thread / MainActor in production.
 public final class NiapInputStateMachine {
     public private(set) var mode: InputMode = .zhToEn
+    private var lastNonEnglishMode: InputMode = .zhToEn
+    public private(set) var inlineEnglishMode: InlineEnglishMode = .off
     public private(set) var style: TranslationStyle = .natural
     public private(set) var sentenceBuffer: String = ""
 
@@ -126,16 +144,70 @@ public final class NiapInputStateMachine {
         guard mode != newMode else { return }
         resetAll()
         mode = newMode
+        if newMode != .english {
+            lastNonEnglishMode = newMode
+        }
         notifyStateChanged()
     }
 
     public func toggleQuickMode() {
-        // Quick Shift tap toggles between ZH->EN and ABC (like macOS native IME)
+        // Quick Shift tap toggles between last active CN mode (ZH->EN or ZH) and ABC
         if mode == .english {
-            setMode(.zhToEn)
+            setMode(lastNonEnglishMode)
         } else {
+            lastNonEnglishMode = mode
             setMode(.english)
         }
+    }
+
+    /// Context-aware Shift tap:
+    /// - Inside an active ZH->EN sentence buffer (or active Pinyin): toggles inline English WITHOUT flushing/breaking the sentence!
+    /// - Outside a sentence buffer: toggles global mode between ZH->EN/ZH and ABC.
+    public func handleShiftTap() -> (toastText: String?, committed: String?) {
+        let snap = pinyin.currentSnapshot()
+
+        if mode == .zhToEn && (snap.isComposing || !sentenceBuffer.isEmpty) {
+            if snap.isComposing {
+                // Convert active raw Pinyin letters straight into literal English inside sentenceBuffer
+                let rawAscii = Self.extractRawAscii(from: snap.preedit)
+                pinyin.clearComposition()
+                if !rawAscii.isEmpty {
+                    appendEnglishToken(rawAscii, addLeadingSpaceIfAfterCJK: true)
+                }
+                inlineEnglishMode = .manual
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return (nil, nil)
+            } else {
+                // Toggle inline English on/off inside the existing sentence buffer
+                if inlineEnglishMode == .off {
+                    inlineEnglishMode = .manual
+                    if Self.endsWithCJK(sentenceBuffer) {
+                        sentenceBuffer.append(" ")
+                    }
+                } else {
+                    inlineEnglishMode = .off
+                    if Self.endsWithASCIIWord(sentenceBuffer) {
+                        sentenceBuffer.append(" ")
+                    }
+                }
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return (nil, nil)
+            }
+        }
+
+        if mode == .chinese && snap.isComposing {
+            let rawAscii = Self.extractRawAscii(from: snap.preedit)
+            pinyin.clearComposition()
+            lastNonEnglishMode = .chinese
+            mode = .english
+            notifyStateChanged()
+            return (mode.shortBadge, rawAscii.isEmpty ? nil : rawAscii)
+        }
+
+        toggleQuickMode()
+        return (mode.shortBadge, nil)
     }
 
     public func cycleAllModes() {
@@ -162,6 +234,7 @@ public final class NiapInputStateMachine {
         previewGeneration &+= 1
         pinyin.clearComposition()
         sentenceBuffer = ""
+        inlineEnglishMode = .off
         lastTranslatedChinese = ""
         currentEnglishPreview = ""
         translationStatus = .idle
@@ -222,6 +295,7 @@ public final class NiapInputStateMachine {
         return HUDState(
             isVisible: visible,
             mode: mode,
+            inlineEnglishMode: inlineEnglishMode,
             style: style,
             sentenceBuffer: sentenceBuffer,
             activePinyinPreedit: activePreedit,
@@ -298,6 +372,12 @@ public final class NiapInputStateMachine {
 
         switch event {
         case .letter(let ch):
+            if inlineEnglishMode != .off {
+                sentenceBuffer.append(ch)
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
             guard let ascii = ch.asciiValue else { return .passThrough }
             let (_, committed) = pinyin.processKey(keycode: Int32(ascii), modifiers: 0)
             if let committed, !committed.isEmpty {
@@ -308,26 +388,46 @@ public final class NiapInputStateMachine {
             return .handled
 
         case .uppercaseLetter(let ch):
-            if isComposingPinyin {
-                // Commit active candidate into sentence buffer, then append English uppercase letter
-                if let committed = pinyin.commitComposition(), !committed.isEmpty {
-                    sentenceBuffer += committed
-                }
+            if inlineEnglishMode != .off {
                 sentenceBuffer.append(ch)
                 scheduleLivePreview(immediate: false)
                 notifyStateChanged()
                 return .handled
-            } else if !sentenceBuffer.isEmpty {
-                sentenceBuffer.append(ch)
-                scheduleLivePreview(immediate: false)
-                notifyStateChanged()
-                return .handled
-            } else {
-                // Starting with uppercase letter outside buffer -> pass through cleanly (e.g. typing "OK", "API")
-                return .passThrough
             }
 
+            if isComposingPinyin {
+                // Handle camelCase/mixed-case words like "macOS", "iPhone" vs finishing Chinese Pinyin then typing "Swift"
+                let topText = snap.candidates.first?.text ?? ""
+                let rawAscii = Self.extractRawAscii(from: snap.preedit)
+                if !topText.isEmpty && !HyMTTranslationClient.containsCJK(topText) && !rawAscii.isEmpty {
+                    pinyin.clearComposition()
+                    appendEnglishToken(rawAscii + String(ch), addLeadingSpaceIfAfterCJK: true)
+                } else {
+                    if let committed = pinyin.commitComposition(), !committed.isEmpty {
+                        sentenceBuffer += committed
+                    }
+                    appendEnglishToken(String(ch), addLeadingSpaceIfAfterCJK: true)
+                }
+                inlineEnglishMode = .autoWord
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
+
+            // Start or continue a capitalized English word seamlessly (e.g. "Swift", "GitHub", "NiapInput")
+            appendEnglishToken(String(ch), addLeadingSpaceIfAfterCJK: true)
+            inlineEnglishMode = .autoWord
+            scheduleLivePreview(immediate: false)
+            notifyStateChanged()
+            return .handled
+
         case .digit(let n):
+            if inlineEnglishMode != .off {
+                sentenceBuffer += "\(n)"
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
             if isComposingPinyin {
                 if n >= 1 && n <= 9 {
                     let idx = n - 1
@@ -357,7 +457,41 @@ public final class NiapInputStateMachine {
                 return .passThrough
             }
 
-        case .space:
+        case .space(let shift):
+            // Shift+Space while composing Pinyin -> accept raw ASCII letters verbatim into sentenceBuffer!
+            if shift && isComposingPinyin {
+                let rawAscii = Self.extractRawAscii(from: snap.preedit)
+                pinyin.clearComposition()
+                if !rawAscii.isEmpty {
+                    appendEnglishToken(rawAscii, addLeadingSpaceIfAfterCJK: true)
+                    sentenceBuffer.append(" ")
+                }
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
+
+            // In autoWord English mode (started by uppercase letter), Space ends the English word & resumes Pinyin!
+            if inlineEnglishMode == .autoWord {
+                inlineEnglishMode = .off
+                if !sentenceBuffer.hasSuffix(" ") {
+                    sentenceBuffer.append(" ")
+                }
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
+
+            // In manual inline English mode (toggled via Shift tap), Space stays in inline English for multi-word phrases
+            if inlineEnglishMode == .manual {
+                if !sentenceBuffer.hasSuffix(" ") {
+                    sentenceBuffer.append(" ")
+                }
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
+
             if isComposingPinyin {
                 let (_, committed) = pinyin.processKey(keycode: 0x0020, modifiers: 0)
                 if let committed, !committed.isEmpty {
@@ -367,7 +501,6 @@ public final class NiapInputStateMachine {
                 notifyStateChanged()
                 return .handled
             } else if !sentenceBuffer.isEmpty {
-                // Allow inserting a space in sentence buffer for mixed CN + EN words
                 if !sentenceBuffer.hasSuffix(" ") {
                     sentenceBuffer.append(" ")
                     notifyStateChanged()
@@ -378,6 +511,14 @@ public final class NiapInputStateMachine {
             }
 
         case .punctuation(let ch):
+            // In inline English mode, keep all punctuation as ASCII half-width (e.g. README.md, docker-compose.yml, don't)
+            if inlineEnglishMode != .off {
+                sentenceBuffer.append(ch)
+                scheduleLivePreview(immediate: false)
+                notifyStateChanged()
+                return .handled
+            }
+
             // Page navigation when Pinyin is composing and user presses '-' or '='
             if isComposingPinyin && ch == "-" {
                 _ = pinyin.changePage(backward: true)
@@ -401,12 +542,18 @@ public final class NiapInputStateMachine {
                 if let committed = pinyin.commitComposition(), !committed.isEmpty {
                     sentenceBuffer += committed
                 }
-                sentenceBuffer.append(Self.mapPunctuationForChineseSentence(ch))
+                let mapped = Self.shouldKeepAsciiPunctuation(ch, after: sentenceBuffer)
+                    ? ch
+                    : Self.mapPunctuationForChineseSentence(ch)
+                sentenceBuffer.append(mapped)
                 scheduleLivePreview(immediate: false)
                 notifyStateChanged()
                 return .handled
             } else if !sentenceBuffer.isEmpty {
-                sentenceBuffer.append(Self.mapPunctuationForChineseSentence(ch))
+                let mapped = Self.shouldKeepAsciiPunctuation(ch, after: sentenceBuffer)
+                    ? ch
+                    : Self.mapPunctuationForChineseSentence(ch)
+                sentenceBuffer.append(mapped)
                 scheduleLivePreview(immediate: false)
                 notifyStateChanged()
                 return .handled
@@ -426,6 +573,12 @@ public final class NiapInputStateMachine {
                 if sentenceBuffer.isEmpty {
                     resetAll()
                 } else {
+                    // If we backspaced out of an auto-English word back to whitespace or CJK, return to Pinyin cleanly
+                    if inlineEnglishMode == .autoWord,
+                       let last = sentenceBuffer.last,
+                       last.isWhitespace || Self.isCJKChar(last) {
+                        inlineEnglishMode = .off
+                    }
                     scheduleLivePreview(immediate: false)
                     notifyStateChanged()
                 }
@@ -597,8 +750,14 @@ public final class NiapInputStateMachine {
             notifyStateChanged()
             return .commit(committed + "\(n)")
 
-        case .space:
+        case .space(let shift):
             guard isComposing else { return .passThrough }
+            if shift {
+                let raw = Self.extractRawAscii(from: snap.preedit)
+                pinyin.clearComposition()
+                notifyStateChanged()
+                return raw.isEmpty ? .handled : .commit(raw)
+            }
             let (_, committed) = pinyin.processKey(keycode: 0x0020, modifiers: 0)
             notifyStateChanged()
             if let committed, !committed.isEmpty { return .commit(committed) }
@@ -800,6 +959,52 @@ public final class NiapInputStateMachine {
 
     private func notifyStateChanged() {
         onStateChanged?(currentHUDState(), currentMarkedText())
+    }
+
+    private func appendEnglishToken(_ token: String, addLeadingSpaceIfAfterCJK: Bool) {
+        if addLeadingSpaceIfAfterCJK && Self.endsWithCJK(sentenceBuffer) {
+            sentenceBuffer.append(" ")
+        }
+        sentenceBuffer += token
+    }
+
+    private static func extractRawAscii(from preedit: String) -> String {
+        preedit.replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "'", with: "")
+    }
+
+    private static func isCJKChar(_ ch: Character) -> Bool {
+        for scalar in ch.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func endsWithCJK(_ s: String) -> Bool {
+        guard let last = s.last else { return false }
+        return isCJKChar(last)
+    }
+
+    private static func endsWithASCIIWord(_ s: String) -> Bool {
+        guard let last = s.last else { return false }
+        return last.isASCII && (last.isLetter || last.isNumber)
+    }
+
+    private static func shouldKeepAsciiPunctuation(_ ch: Character, after buffer: String) -> Bool {
+        guard let last = buffer.last else { return false }
+        if last.isASCII && (last.isLetter || last.isNumber) {
+            // Keep technical/numeric ASCII punctuation right after English letters or digits (e.g. 3.14, README.md, http:, a_b, a-b)
+            switch ch {
+            case ".", ":", "-", "_", "/", "@", "#":
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private static func mapPunctuationForChineseSentence(_ ch: Character) -> Character {

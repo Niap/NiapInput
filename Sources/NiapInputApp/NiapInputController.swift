@@ -139,12 +139,16 @@ final class NiapInputController: IMKInputController {
             shiftPressedAlone = false
             let elapsed = event.timestamp - shiftPressTimestamp
             if elapsed < 0.4 {
-                // Quick Shift tap -> toggle ZH->EN <-> ABC
-                if let flushed = stateMachine.flushOnDeactivate(), !flushed.isEmpty {
-                    commitTextToActiveClient(flushed)
+                // Context-aware Shift tap:
+                // - Inside an active sentence buffer: toggles inline English WITHOUT flushing the sentence!
+                // - Outside a sentence buffer: toggles global mode (ZH->EN / ZH <-> ABC).
+                let (toastText, committed) = stateMachine.handleShiftTap()
+                if let committed, !committed.isEmpty {
+                    commitTextToActiveClient(committed)
                 }
-                stateMachine.toggleQuickMode()
-                ModeToastWindow.shared.show(text: stateMachine.mode.shortBadge, near: caretRect())
+                if let toastText {
+                    ModeToastWindow.shared.show(text: toastText, near: caretRect())
+                }
             }
         } else {
             shiftPressedAlone = false
@@ -163,7 +167,7 @@ final class NiapInputController: IMKInputController {
         case kVK_Escape:
             return .escape
         case kVK_Space:
-            return .space
+            return .space(shift: shift)
         case kVK_Tab:
             return .tab
         case kVK_UpArrow:
